@@ -6,7 +6,8 @@ STATE_DIR="$LAB_ROOT/.lab-state"
 [ -f "$STATE_DIR/env" ] && source "$STATE_DIR/env"
 export AWS_PROFILE="${LAB_AWS_PROFILE:-platform-admin}"
 export AWS_REGION="${LAB_AWS_REGION:-us-east-1}"
-LAB_CONTEXT="gpu-lab"
+LAB_TARGET="$(cat "$STATE_DIR/target" 2>/dev/null || echo aws)"
+if [ "$LAB_TARGET" = local ]; then LAB_CONTEXT="kind-gpu-lab"; else LAB_CONTEXT="gpu-lab"; fi
 LAB_CLUSTER="gpu-lab"
 EXPECTED_ACCOUNT="${LAB_AWS_ACCOUNT:-}"   # set in .lab-state/env after the operator confirms it
 mkdir -p "$STATE_DIR"

@@ -13,7 +13,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 STATE = ROOT / ".lab-state"
-CONTEXT = "gpu-lab"
+# Target: "aws" (EKS via scripts/up.sh) or "local" (kind via scripts/local-up.sh).
+TARGET = (STATE / "target").read_text().strip() if (STATE / "target").exists() else "aws"
+CONTEXT = "kind-gpu-lab" if TARGET == "local" else "gpu-lab"
 CLUSTER_NAME = "gpu-lab"
 _verified = False
 
@@ -43,7 +45,9 @@ def verify_context():
         raise GuardError(f"kube context '{CONTEXT}' not found. Refusing to run.")
     cluster = next((c for c in cfg.get("clusters", []) if c["name"] == ctx["context"]["cluster"]), None)
     server = cluster["cluster"]["server"] if cluster else ""
-    if server != expected or not ctx["context"]["cluster"].endswith(f"cluster/{CLUSTER_NAME}"):
+    cluster_ok = (ctx["context"]["cluster"] == "kind-gpu-lab" if TARGET == "local"
+                  else ctx["context"]["cluster"].endswith(f"cluster/{CLUSTER_NAME}"))
+    if server != expected or not cluster_ok:
         raise GuardError(f"Context '{CONTEXT}' points at {server} ({ctx['context']['cluster']}), "
                          f"not the lab cluster {expected}. Refusing to run.")
     _verified = True
@@ -112,6 +116,19 @@ def aws(*args, check=True, timeout=120):
     if check and p.returncode != 0:
         raise RuntimeError(f"aws {' '.join(args[:3])} failed: {p.stderr.strip()[:400]}")
     return json.loads(p.stdout) if p.stdout.strip() else {}
+
+
+def node_exec(node_name, commands):
+    """Run root shell commands on a REAL worker: `docker exec` for kind, SSM for EC2."""
+    node = get("node", node_name)
+    pid = node["spec"].get("providerID", "")
+    if pid.startswith("kind://"):
+        out = []
+        for c in commands:
+            p = _raw(["docker", "exec", node_name, "sh", "-c", c], check=True)
+            out.append(p.stdout)
+        return "".join(out)
+    return ssm_run(instance_id_for_node(node_name), commands)
 
 
 def instance_id_for_node(node_name):

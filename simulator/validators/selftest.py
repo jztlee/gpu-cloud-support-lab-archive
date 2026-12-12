@@ -40,7 +40,7 @@ def fix(sid, data):
     elif sid == "cordoned-nodes":
         k("uncordon", "gpu-h100-node-01", "gpu-h100-node-02")
     elif sid == "node-notready":
-        kube.ssm_run(data["instance_id"], ["systemctl start kubelet"])
+        kube.node_exec(data["node"], ["systemctl start kubelet"])
     elif sid == "gpu-quota":
         k("patch", "resourcequota", "atlas-compute-quota", "-n", "atlas-ai", "--type=merge",
           "-p", '{"spec":{"hard":{"requests.nvidia.com/gpu":"24"}}}')
@@ -77,6 +77,18 @@ def fix(sid, data):
                    "metadata": {"name": "pipeline-scratch", "namespace": "vector-research"},
                    "spec": {"accessModes": ["ReadWriteOnce"], "storageClassName": "gp3",
                             "resources": {"requests": {"storage": "1Gi"}}}})
+    elif sid == "limitrange-max":
+        apply_obj(manifest_obj(VECTOR, "LimitRange", "vector-defaults"))
+        k("scale", "deploy/feature-store", "-n", "vector-research", "--replicas=0")
+        k("scale", "deploy/feature-store", "-n", "vector-research", "--replicas=1")
+    elif sid == "limitrange-default":
+        apply_obj(manifest_obj(MERIDIAN, "Deployment", "inference-api"))
+    elif sid == "lb-rogue-endpoint":
+        k("delete", "deployment", "inference-api-canary", "-n", "meridian-intelligence")
+    elif sid == "storage-affinity":
+        k("scale", "deploy/feature-store", "-n", "vector-research", "--replicas=1")
+    elif sid == "scrape-failure":
+        apply_obj(manifest_obj(MERIDIAN, "ServiceMonitor", "inference-api"))
     elif sid == "rbac-serviceaccount":
         apply_obj(manifest_obj(VECTOR, "RoleBinding", "pipeline-runner-config"))
     if BY_ID[sid]["customer"] == "Vector Research":

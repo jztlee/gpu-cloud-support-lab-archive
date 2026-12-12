@@ -452,6 +452,9 @@ def cmd_destroy(a):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "linux":
+        from engine import linux
+        return linux.main(sys.argv[2:])
     ap = argparse.ArgumentParser(prog="lab", description="GPU cloud support training CLI")
     sp = ap.add_subparsers(dest="cmd", required=True)
     sp.add_parser("start").set_defaults(f=cmd_start)

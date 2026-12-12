@@ -104,16 +104,16 @@ def inj_cordoned(state):
 def inj_node_notready(state):
     pods = kjson("get", "pods", "-n", "meridian-intelligence", "-l", "app=inference-api")["items"]
     node = next(p["spec"]["nodeName"] for p in pods if p["spec"].get("nodeName"))
-    iid = kube.instance_id_for_node(node)
-    state["node"], state["instance_id"] = node, iid
-    kube.ssm_run(iid, ["systemctl stop kubelet"])
+    state["node"] = node
+    if kube.TARGET != "local":
+        state["instance_id"] = kube.instance_id_for_node(node)
+    kube.node_exec(node, ["systemctl stop kubelet"])
 
 
 def cleanup_node_notready(state):
-    iid = state.get("instance_id")
-    if iid:
+    if state.get("node"):
         try:
-            kube.ssm_run(iid, ["systemctl start kubelet"])
+            kube.node_exec(state["node"], ["systemctl start kubelet"])
         except Exception as e:  # noqa
             print(f"  ! could not restart kubelet via SSM: {e}")
 
@@ -230,6 +230,80 @@ def cleanup_pvc_pending(state):
 
 def inj_rbac(state):
     kubectl("delete", "rolebinding", "pipeline-runner-config", "-n", "vector-research")
+
+
+# ---------------------------------------------------------------------------
+# Stage 2 scenarios: limits, load balancing, storage, observability
+# ---------------------------------------------------------------------------
+def inj_limitrange_max(state):
+    lr = manifest_obj(VECTOR, "LimitRange", "vector-defaults")
+    lr["spec"]["limits"][0]["max"] = {"memory": "96Mi", "cpu": "500m"}
+    apply_obj(lr)
+    fs = manifest_obj(VECTOR, "Deployment", "feature-store")
+    fs["spec"]["template"]["metadata"].setdefault("annotations", {})["ops.vector.ai/restarted"] = "governance-review"
+    apply_obj(fs)
+
+
+def inj_limitrange_default(state):
+    lr = {"apiVersion": "v1", "kind": "LimitRange",
+          "metadata": {"name": "tenant-defaults", "namespace": "meridian-intelligence",
+                       "annotations": {"platform.gpu-cloud/owner": "tenant-admin"}},
+          "spec": {"limits": [{"type": "Container", "default": {"cpu": "200m", "memory": "64Mi"},
+                               "defaultRequest": {"cpu": "50m", "memory": "48Mi"}}]}}
+    apply_obj(lr)
+    d = _bump_template(_inference(), "v3.4.0-use-platform-defaults")
+    d["spec"]["template"]["spec"]["containers"][0].pop("resources", None)
+    apply_obj(d)
+
+
+def cleanup_limitrange_default(state):
+    kubectl("delete", "limitrange", "tenant-defaults", "-n", "meridian-intelligence", "--ignore-not-found")
+
+
+def inj_lb_rogue_endpoint(state):
+    d = _inference()
+    d["metadata"]["name"] = "inference-api-canary"
+    d["metadata"]["labels"] = {"app": "inference-api-canary", "track": "canary"}
+    d["spec"]["replicas"] = 1
+    d["spec"]["selector"] = {"matchLabels": {"app": "inference-api", "track": "canary"}}
+    d["spec"]["template"]["metadata"]["labels"] = {"app": "inference-api", "tier": "api", "track": "canary"}
+    c = d["spec"]["template"]["spec"]["containers"][0]
+    c["env"] = [{"name": "API_KEY", "value": "canary-test-key"}]
+    apply_obj(d)
+    time.sleep(20)
+
+
+def cleanup_lb_rogue_endpoint(state):
+    kubectl("delete", "deployment", "inference-api-canary", "-n", "meridian-intelligence", "--ignore-not-found")
+
+
+def inj_storage_affinity(state):
+    fs = manifest_obj(VECTOR, "Deployment", "feature-store")
+    fs["spec"]["replicas"] = 2
+    fs["spec"]["template"]["spec"]["affinity"] = {"podAntiAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": [
+        {"labelSelector": {"matchLabels": {"app": "feature-store"}}, "topologyKey": "kubernetes.io/hostname"}]}}
+    apply_obj(fs)
+
+
+def inj_scrape_failure(state):
+    sm = manifest_obj(MERIDIAN, "ServiceMonitor", "inference-api")
+    sm["spec"]["endpoints"][0]["port"] = "metrics"
+    apply_obj(sm)
+
+
+def chk_scrape(state):
+    import urllib.parse
+    q = urllib.parse.quote('count(up{job="inference-api"} == 1)')
+    p = kubectl("get", "--raw",
+                f"/api/v1/namespaces/monitoring/services/kps-prometheus:9090/proxy/api/v1/query?query={q}", check=False)
+    n = 0
+    try:
+        res = json.loads(p.stdout)["data"]["result"]
+        n = int(float(res[0]["value"][1])) if res else 0
+    except Exception:
+        pass
+    return [(n >= 2, "Inference API metrics collected by monitoring (Grafana has data)", f"{n} healthy scrape targets"),
+            c.inference_api_works(attempts=3)]
 
 
 # ---------------------------------------------------------------------------
@@ -380,6 +454,51 @@ SCENARIOS = [
          impact="Data pipelines down.",
          expected="Pipeline runs succeed.",
          evidence="Pipeline log shows a failure in its first step.",
+         ),
+    dict(id="limitrange-max", priority=2, category="Resource limits", customer="Vector Research", severity="P1",
+         inject=inj_limitrange_max, checks=lambda s: [c.feature_store_reachable()] + _vector_core(s),
+         symptoms="Our feature store disappeared after a routine restart this morning. There isn't even a pod for it "
+                  "now, and every pipeline run fails. Our platform team did a 'resource governance' review yesterday.",
+         impact="All feature pipelines down; models serving stale features.",
+         expected="Feature store running and pipelines succeeding.",
+         evidence="`kubectl get pods -n vector-research` shows no feature-store pod.",
+         ),
+    dict(id="limitrange-default", priority=2, category="Resource limits", customer="Meridian Intelligence",
+         severity="P2", inject=inj_limitrange_default, cleanup=cleanup_limitrange_default, checks=_meridian_core,
+         symptoms="To simplify our manifests we removed the hard-coded CPU/memory settings from inference-api and let "
+                  "the platform defaults apply (v3.4.0). The new pods keep restarting and the rollout is stuck.",
+         impact="Half capacity; release blocked.",
+         expected="v3.4.0 rolled out and stable.",
+         evidence="Restart count climbing on the new pod.",
+         ),
+    dict(id="lb-rogue-endpoint", priority=3, category="Load balancing", customer="Meridian Intelligence",
+         severity="P1", inject=inj_lb_rogue_endpoint, cleanup=cleanup_lb_rogue_endpoint,
+         checks=lambda s: [c.deployment_healthy("meridian-intelligence", "inference-api", 2,
+                                                "Meridian inference-api: all replicas available"),
+                           c.inference_api_works(attempts=15)],
+         symptoms="Since about an hour ago roughly one in three API calls returns 401 Unauthorized. Same client, same "
+                  "API key, and retries usually succeed. Is your load balancer sending us to the wrong place?",
+         impact="~30% of customer-facing requests failing; SLA at risk.",
+         expected="100% of authenticated requests succeed.",
+         evidence="Client logs: intermittent HTTP 401 from http://inference-api.meridian-intelligence.",
+         ),
+    dict(id="storage-affinity", priority=3, category="Storage", customer="Vector Research", severity="P3",
+         inject=inj_storage_affinity, checks=lambda s: [
+             c.deployment_healthy("vector-research", "feature-store", 1, "Feature store: all replicas available")]
+             + _vector_core(s),
+         symptoms="We scaled our feature store to 2 replicas on separate nodes for high availability. The second "
+                  "replica has been Pending for 20 minutes. Are you out of capacity?",
+         impact="No HA for the feature store; scaling change stuck.",
+         expected="Feature store highly available and healthy.",
+         evidence="One feature-store pod Running, one Pending.",
+         ),
+    dict(id="scrape-failure", priority=4, category="Observability", customer="Meridian Intelligence",
+         severity="P2", inject=inj_scrape_failure, checks=chk_scrape,
+         symptoms="Your Grafana dashboard shows our inference API at ZERO requests per second and our SLO alert "
+                  "fired, but our own access logs show normal traffic and customers are happy. Which one is lying?",
+         impact="False alarms and no visibility into a production API.",
+         expected="Dashboards show the API's real traffic and latency.",
+         evidence="Grafana 'Requests/s by status code' panel: No data since this morning.",
          ),
 ]
 

@@ -10,8 +10,17 @@ k wait --for=condition=Ready node -l lab.gpu-cloud/node-kind=real-cpu-worker --t
 
 log "namespaces, storage class, probe, tenant RBAC"
 k apply -f "$LAB_ROOT/kubernetes/platform/"
-# EKS ships a non-encrypted gp2 class; make sure only gp3 is default
-k annotate storageclass gp2 storageclass.kubernetes.io/is-default-class=false --overwrite 2>/dev/null || true
+if [ "$LAB_TARGET" = local ]; then
+  k apply -f "$LAB_ROOT/kubernetes/storage/local-gp3.yaml"
+  k annotate storageclass standard storageclass.kubernetes.io/is-default-class=false --overwrite 2>/dev/null || true
+  KPS_EXTRA=(-f "$LAB_ROOT/observability/local-overrides.yaml")
+  MS_EXTRA=(--set "args={--kubelet-insecure-tls}")
+else
+  k apply -f "$LAB_ROOT/kubernetes/storage/aws-gp3.yaml"
+  # EKS ships a non-encrypted gp2 class; make sure only gp3 is default
+  k annotate storageclass gp2 storageclass.kubernetes.io/is-default-class=false --overwrite 2>/dev/null || true
+  KPS_EXTRA=(); MS_EXTRA=()
+fi
 
 log "monitoring (kube-prometheus-stack $KPS_VERSION)"
 if ! k -n monitoring get secret grafana-admin >/dev/null 2>&1; then
@@ -21,14 +30,14 @@ fi
 h repo add prometheus-community https://prometheus-community.github.io/helm-charts >/dev/null 2>&1 || true
 h repo update prometheus-community >/dev/null
 h upgrade --install kps prometheus-community/kube-prometheus-stack --version "$KPS_VERSION" \
-  -n monitoring -f "$LAB_ROOT/observability/kube-prometheus-stack-values.yaml" --wait --timeout 10m
+  -n monitoring -f "$LAB_ROOT/observability/kube-prometheus-stack-values.yaml" ${KPS_EXTRA[@]+"${KPS_EXTRA[@]}"} --wait --timeout 10m
 k apply -f "$LAB_ROOT/observability/lab-alert-rules.yaml"
 k apply -f "$LAB_ROOT/observability/dashboards/gpu-lab-dashboard-configmap.json"
 
 log "metrics-server (kubectl top)"
 h repo add metrics-server https://kubernetes-sigs.github.io/metrics-server/ >/dev/null 2>&1 || true
 h upgrade --install metrics-server metrics-server/metrics-server -n kube-system --version 3.13.1 \
-  --set nodeSelector."lab\.gpu-cloud/node-kind"=real-cpu-worker --wait --timeout 5m
+  --set nodeSelector."lab\.gpu-cloud/node-kind"=real-cpu-worker ${MS_EXTRA[@]+"${MS_EXTRA[@]}"} --wait --timeout 5m
 
 log "KWOK $KWOK_VERSION + simulated GPU nodes"
 k apply -f "$LAB_ROOT/gpu-simulation/vendor/kwok-$KWOK_VERSION.yaml"
