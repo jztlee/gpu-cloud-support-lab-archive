@@ -89,6 +89,17 @@ def fix(sid, data):
         k("scale", "deploy/feature-store", "-n", "vector-research", "--replicas=1")
     elif sid == "scrape-failure":
         apply_obj(manifest_obj(MERIDIAN, "ServiceMonitor", "inference-api"))
+    elif sid == "liveness-probe":
+        apply_obj(manifest_obj(MERIDIAN, "Deployment", "inference-api"))
+    elif sid in ("target-port", "multi-layer"):
+        apply_obj(manifest_obj(VECTOR, "Service", "feature-store"))
+        apply_obj(manifest_obj(VECTOR, "NetworkPolicy", "feature-store-ingress"))
+    elif sid == "coredns-outage":
+        k("scale", "deployment", "coredns", "-n", "kube-system", "--replicas=2")
+    elif sid == "tenant-isolation":
+        k("delete", "rolebinding", "joint-project-access", "-n", "vector-research")
+    elif sid == "gpu-util-anomaly":
+        k("delete", "pod", data["pod"], "-n", "atlas-ai", "--wait=false")
     elif sid == "rbac-serviceaccount":
         apply_obj(manifest_obj(VECTOR, "RoleBinding", "pipeline-runner-config"))
     if BY_ID[sid]["customer"] == "Vector Research":

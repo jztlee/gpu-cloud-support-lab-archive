@@ -100,6 +100,13 @@ def restore_baseline(state=None, quiet=False):
     kubectl("apply", "-f", str(ROOT / "gpu-simulation/gpu-sim-components.yaml"))
     kubectl("apply", "-f", str(ROOT / "kubernetes/customers/"))
     kubectl("delete", "networkpolicy", "pipeline-egress-lockdown", "-n", "vector-research", "--ignore-not-found")
+    for kind_, name, ns in [("rolebinding", "joint-project-access", "vector-research"),
+                            ("deployment", "inference-api-canary", "meridian-intelligence"),
+                            ("limitrange", "tenant-defaults", "meridian-intelligence")]:
+        kubectl("delete", kind_, name, "-n", ns, "--ignore-not-found")
+    cd = get("deployment", "coredns", "kube-system")
+    if cd and cd["spec"].get("replicas", 0) == 0:
+        kubectl("scale", "deployment", "coredns", "-n", "kube-system", "--replicas=2")
     # device plugin must re-read its (restored) config
     dp = get("deployment", "nvidia-device-plugin-sim", "gpu-sim")
     if not dp or dp.get("status", {}).get("availableReplicas", 0) < 1:

@@ -140,3 +140,16 @@ def deployment_rolled_out_after(ns, name, since_iso):
     since = _ts(since_iso)
     fresh = [p for p in pods if _ts(p["metadata"]["creationTimestamp"]) > since]
     return bool(fresh), f"{ns}/{name} running a current revision", f"{len(fresh)} pods started during incident"
+
+
+def no_restarts(ns, selector, label):
+    pods = kjson("get", "pods", "-n", ns, "-l", selector)["items"]
+    live = [p for p in pods if not p["metadata"].get("deletionTimestamp")]
+    r = sum(cs.get("restartCount", 0) for p in live for cs in p["status"].get("containerStatuses", []))
+    return r == 0 and bool(live), label, f"{r} restarts across {len(live)} pods"
+
+
+def can_i(verb, resource, ns, group, user="lab-check@example"):
+    p = kubectl("auth", "can-i", verb, resource, "-n", ns, f"--as={user}", f"--as-group={group}",
+                "--as-group=system:authenticated", check=False)
+    return p.stdout.strip() == "yes"

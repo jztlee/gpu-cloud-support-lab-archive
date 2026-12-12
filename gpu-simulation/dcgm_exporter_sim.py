@@ -81,7 +81,7 @@ def render():
             temp = (71 + jitter) if busy else 34.0
             power = (640 + 20 * jitter) if busy else 70.0
             xid, health = 0, 1
-            gf = nf.get(str(gpu))
+            gf = nf.get(str(gpu)) or (flt.get("pods", {}).get(pod) if pod else None)
             if gf:
                 xid = gf.get("xid", 0)
                 health = 0 if gf.get("health") in ("degraded", "failed") else 1

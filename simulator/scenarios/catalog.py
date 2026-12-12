@@ -306,6 +306,74 @@ def chk_scrape(state):
             c.inference_api_works(attempts=3)]
 
 
+def inj_liveness(state):
+    d = _bump_template(_inference(), "v3.2.4")
+    d["spec"]["template"]["spec"]["containers"][0]["livenessProbe"]["httpGet"]["path"] = "/health"
+    apply_obj(d)
+
+
+def inj_target_port(state):
+    s_ = manifest_obj(VECTOR, "Service", "feature-store")
+    s_["spec"]["ports"][0]["targetPort"] = 6380
+    apply_obj(s_)
+
+
+def inj_coredns(state):
+    d = get("deployment", "coredns", "kube-system")
+    state["coredns_replicas"] = d["spec"].get("replicas", 2)
+    kubectl("scale", "deployment", "coredns", "-n", "kube-system", "--replicas=0")
+
+
+def cleanup_coredns(state):
+    kubectl("scale", "deployment", "coredns", "-n", "kube-system", f"--replicas={state.get('coredns_replicas', 2)}")
+
+
+def inj_tenant_isolation(state):
+    rb = {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+          "metadata": {"name": "joint-project-access", "namespace": "vector-research",
+                       "annotations": {"requested-by": "ticket OPS-4471 (joint Atlas/Vector benchmark)"}},
+          "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "edit"},
+          "subjects": [{"apiGroup": "rbac.authorization.k8s.io", "kind": "Group", "name": "atlas-ai:engineers"}]}
+    apply_obj(rb)
+
+
+def cleanup_tenant_isolation(state):
+    kubectl("delete", "rolebinding", "joint-project-access", "-n", "vector-research", "--ignore-not-found")
+
+
+def chk_tenant_isolation(state):
+    leak = c.can_i("get", "secrets", "vector-research", "atlas-ai:engineers")
+    own = c.can_i("get", "secrets", "vector-research", "vector-research:engineers")
+    other = any(c.can_i("get", "secrets", ns, "atlas-ai:engineers") for ns in ("meridian-intelligence",))
+    return [(not leak and not other, "Atlas AI users cannot access Vector Research (or other tenants') resources",
+             "cross-tenant access present" if (leak or other) else "isolated"),
+            (own, "Vector Research's own engineers keep their access", "ok" if own else "access lost")]
+
+
+def inj_gpu_util_anomaly(state):
+    pods = kjson("get", "pods", "-n", "atlas-ai", "-l", "app=llm-pretrain")["items"]
+    pod = sorted(p["metadata"]["name"] for p in pods if p["status"].get("phase") == "Running")[0]
+    state["pod"] = pod
+    cm = manifest_obj(GPUSIM, "ConfigMap", "gpu-faults")
+    cm["data"]["faults.json"] = json.dumps({"pods": {pod: {"util": 2}}})
+    apply_obj(cm)
+
+
+def chk_gpu_util(state):
+    gone = get("pod", state["pod"], "atlas-ai") is None
+    return [(gone, "Hung training worker restarted (GPUs doing work again)", "restarted" if gone else "still idle"),
+            c.gpu_workers_running()]
+
+
+def inj_multi_layer(state):
+    s_ = manifest_obj(VECTOR, "Service", "feature-store")
+    s_["spec"]["ports"][0]["targetPort"] = 6380
+    apply_obj(s_)
+    np = manifest_obj(VECTOR, "NetworkPolicy", "feature-store-ingress")
+    np["spec"]["ingress"][0]["from"][0] = {"podSelector": {"matchLabels": {"app": "etl"}}}
+    apply_obj(np)
+
+
 # ---------------------------------------------------------------------------
 # catalog
 # ---------------------------------------------------------------------------
@@ -499,6 +567,58 @@ SCENARIOS = [
          impact="False alarms and no visibility into a production API.",
          expected="Dashboards show the API's real traffic and latency.",
          evidence="Grafana 'Requests/s by status code' panel: No data since this morning.",
+         ),
+    dict(id="liveness-probe", priority=2, category="Workload troubleshooting", customer="Meridian Intelligence",
+         severity="P1", inject=inj_liveness, checks=lambda s: _meridian_core(s) + [
+             c.no_restarts("meridian-intelligence", "app=inference-api", "Inference pods stable (no restarts)")],
+         symptoms="Since v3.2.4 our API keeps dropping connections every half minute or so. Pods restart constantly "
+                  "but the logs look healthy right up until each restart.",
+         impact="Frequent request failures and latency spikes on the paid API.",
+         expected="Stable pods, no restarts, no dropped requests.",
+         evidence="Restart counters climbing on every inference-api pod.",
+         ),
+    dict(id="target-port", priority=3, category="Networking", customer="Vector Research", severity="P2",
+         inject=inj_target_port, checks=lambda s: [c.feature_store_reachable()] + _vector_core(s),
+         symptoms="Our pipeline gets 'connection refused' from the feature store. The Service has endpoints and the "
+                  "Redis pod is healthy. We didn't touch the app, only some Service YAML cleanup.",
+         impact="Pipelines failing.",
+         expected="Pipeline connects to the feature store.",
+         evidence="Pipeline step 'connect' FAILED: connection refused.",
+         ),
+    dict(id="coredns-outage", priority=1, category="Networking / platform", customer="Vector Research",
+         severity="P1", inject=inj_coredns, cleanup=cleanup_coredns,
+         checks=lambda s: [c.deployment_healthy("kube-system", "coredns", 1, "Cluster DNS available")] + _vector_core(s)
+                          + [c.inference_api_works(attempts=3)],
+         symptoms="Our pipelines suddenly can't resolve ANY service names, including our own feature store. We changed "
+                  "nothing. A friend at Meridian on the same cluster says their traffic generator is failing too.",
+         impact="Multiple tenants affected; all name-based connectivity down.",
+         expected="Service names resolve for every tenant.",
+         evidence="Pipeline log: step 'dns' FAILED name resolution.",
+         ),
+    dict(id="tenant-isolation", priority=5, category="Identity / RBAC", customer="Vector Research", severity="P1",
+         inject=inj_tenant_isolation, cleanup=cleanup_tenant_isolation, checks=chk_tenant_isolation,
+         symptoms="SECURITY: our audit shows a user from another company (Atlas AI) listed Secrets in OUR namespace "
+                  "yesterday. How is that possible on a multi-tenant platform? We need an answer and a fix now.",
+         impact="Potential cross-tenant data exposure: security incident.",
+         expected="Only Vector Research identities can access vector-research.",
+         evidence="Audit excerpt: user dev@atlas (group atlas-ai:engineers) GET secrets -n vector-research = allowed.",
+         ),
+    dict(id="gpu-util-anomaly", priority=1, category="GPU observability", customer="Atlas AI (internal alert)",
+         severity="P2", inject=inj_gpu_util_anomaly, checks=chk_gpu_util,
+         symptoms="INTERNAL MONITORING ALERT (not a customer ticket): 'SimulatedGPUAllocatedButIdle' is firing for "
+                  "GPUs reserved by Atlas AI. The customer hasn't noticed yet, but they are paying for idle H100s and "
+                  "their run may be stuck.",
+         impact="Customer burning GPU-hours with no progress; risk of a missed training deadline.",
+         expected="Allocated GPUs doing useful work, or the customer informed and the stuck worker recovered.",
+         evidence="Alertmanager: SimulatedGPUAllocatedButIdle (severity=warning).",
+         ),
+    dict(id="multi-layer", priority=5, category="Networking (multi-cause)", customer="Vector Research",
+         severity="P1", inject=inj_multi_layer, checks=lambda s: [c.feature_store_reachable()] + _vector_core(s),
+         symptoms="After yesterday's 'network hardening' change set, the pipeline can't talk to the feature store at "
+                  "all. Our engineer already fixed 'the problem' once and it's still broken.",
+         impact="All pipelines down.",
+         expected="Pipeline runs succeed.",
+         evidence="Change set touched the feature-store Service and NetworkPolicy.",
          ),
 ]
 
