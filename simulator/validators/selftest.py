@@ -100,6 +100,8 @@ def fix(sid, data):
         k("delete", "rolebinding", "joint-project-access", "-n", "vector-research")
     elif sid == "gpu-util-anomaly":
         k("delete", "pod", data["pod"], "-n", "atlas-ai", "--wait=false")
+    elif sid == "lifecycle-stalled":
+        k("delete", "pod", "debug-notebook-7f9c", "-n", "atlas-ai")
     elif sid == "rbac-serviceaccount":
         apply_obj(manifest_obj(VECTOR, "RoleBinding", "pipeline-runner-config"))
     if BY_ID[sid]["customer"] == "Vector Research":

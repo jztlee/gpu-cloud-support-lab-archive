@@ -331,6 +331,125 @@ mkdir -p /var/log/debug && fallocate -l 400M /var/log/debug/core-dump.bin
                 "directory. Note: deleting a file a process still holds open doesn't free space until the process closes "
                 "it (`lsof | grep deleted`).",
     ),
+    dict(
+        id="fleet-api", topic="Practical scripting: REST API + JSON (curl/jq)",
+        task="A fleet API runs on this box at http://localhost:8088. `GET /machines` lists machines as JSON. "
+             "`POST /machines/<id>/offline` takes one offline. Mark EVERY machine whose `healthy` is false offline, and "
+             "no others. Use curl + jq (a loop is fine).",
+        setup=r"""
+mkdir -p /opt/fleet
+cat > /opt/fleet/api.py <<'EOP'
+import json, re
+from http.server import BaseHTTPRequestHandler, HTTPServer
+DB = "/var/lib/lab/fleet.json"
+def load(): return json.load(open(DB))
+def save(d): json.dump(d, open(DB, "w"))
+class H(BaseHTTPRequestHandler):
+    def _s(self, code, obj):
+        self.send_response(code); self.send_header("Content-Type", "application/json"); self.end_headers()
+        self.wfile.write((json.dumps(obj) + "\n").encode())
+    def do_GET(self):
+        if self.path.rstrip("/") == "/machines": return self._s(200, load())
+        self._s(404, {"error": "not found"})
+    def do_POST(self):
+        m = re.fullmatch(r"/machines/([\w-]+)/offline", self.path)
+        if not m: return self._s(404, {"error": "not found"})
+        d = load()
+        for x in d:
+            if x["id"] == m.group(1):
+                x["state"] = "offline"; save(d); return self._s(200, x)
+        self._s(404, {"error": "no such machine"})
+    def log_message(self, *a): pass
+HTTPServer(("127.0.0.1", 8088), H).serve_forever()
+EOP
+python3 - <<'EOJ'
+import json, random
+random.seed(7)
+ms = [{"id": f"m-{i:03d}", "hostname": f"gpu-h100-{i:03d}", "healthy": random.random() > 0.25, "state": "production"} for i in range(1, 21)]
+json.dump(ms, open("/var/lib/lab/fleet.json", "w"))
+EOJ
+cat > /etc/systemd/system/fleet-api.service <<'EOS'
+[Unit]
+Description=Lab fleet API
+[Service]
+ExecStart=/usr/bin/python3 /opt/fleet/api.py
+Restart=always
+[Install]
+WantedBy=multi-user.target
+EOS
+systemctl daemon-reload; systemctl restart fleet-api; sleep 1
+""",
+        check=r"""
+python3 - <<'EOC'
+import json, sys
+d = json.load(open("/var/lib/lab/fleet.json"))
+ok = all((m["state"] == "offline") == (not m["healthy"]) for m in d)
+sys.exit(0 if ok else 1)
+EOC
+""",
+        hints=["APIs and JSON: fetch the list, filter it, act on each item.",
+               "Look at the JSON first, then select the ids where healthy is false.",
+               "curl -s localhost:8088/machines | jq '.[] | select(.healthy==false) | .id'",
+               "for id in $(curl -s localhost:8088/machines | jq -r '.[] | select(.healthy==false) | .id'); do curl -s -X POST localhost:8088/machines/$id/offline; done"],
+        explain="`jq '.[] | select(.healthy==false) | .id'` iterates the array, filters, and projects one field; `-r` "
+                "prints raw strings for a shell loop. In an interview, also mention safety: dry-run first (echo the "
+                "ids), rate-limit, check each response code, and log what you changed. The same shape fits 'drain these "
+                "nodes' with kubectl and jq.",
+    ),
+    dict(
+        id="slurm", topic="Slurm (SUNK concepts): drained node, pending job",
+        task="User `support` submitted a job on this one-node Slurm cluster, and it sits PENDING. Find out why "
+             "(job reason + node drain reason). The platform team says the InfiniBand device problem from that drain "
+             "reason has now been fixed on the node. Verify the device is present, return the node to service, and "
+             "confirm the job completes.",
+        setup=r"""
+mkdir -p /etc/slurm /var/spool/slurmctld /var/spool/slurmd /var/log/slurm && chown slurm: /var/spool/slurmctld /var/log/slurm 2>/dev/null || true
+[ -f /etc/munge/munge.key ] || (mungekey -c -f 2>/dev/null || dd if=/dev/urandom bs=1 count=1024 of=/etc/munge/munge.key status=none)
+chown munge: /etc/munge/munge.key; chmod 400 /etc/munge/munge.key
+CPUS=$(nproc)
+cat > /etc/slurm/slurm.conf <<EOC
+ClusterName=lab
+SlurmctldHost=linux-lab
+SlurmUser=slurm
+AuthType=auth/munge
+ProctrackType=proctrack/linuxproc
+TaskPlugin=task/none
+JobAcctGatherType=jobacct_gather/none
+SelectType=select/cons_tres
+SelectTypeParameters=CR_Core
+MpiDefault=none
+ReturnToService=0
+StateSaveLocation=/var/spool/slurmctld
+SlurmdSpoolDir=/var/spool/slurmd
+SlurmctldLogFile=/var/log/slurm/slurmctld.log
+SlurmdLogFile=/var/log/slurm/slurmd.log
+NodeName=linux-lab CPUs=$CPUS State=UNKNOWN
+PartitionName=gpu Nodes=linux-lab Default=YES MaxTime=INFINITE State=UP
+EOC
+printf 'CgroupPlugin=disabled\n' > /etc/slurm/cgroup.conf
+id support >/dev/null 2>&1 || useradd -m -s /bin/bash support
+systemctl restart munge slurmctld slurmd; sleep 3
+scontrol update nodename=linux-lab state=resume >/dev/null 2>&1 || true
+rmdir /dev/infiniband 2>/dev/null || true
+scontrol update nodename=linux-lab state=drain reason="NHC: check_file_test: -e /dev/infiniband returned 1"
+rm -f /home/support/train-*.out
+su - support -c 'sbatch --job-name=train-rank0 --output=/home/support/train-%j.out --wrap "hostname; echo training step ok"' >/dev/null
+mkdir -p /dev/infiniband
+""",
+        check=r"""
+[ -z "$(squeue -h)" ] && ls /home/support/train-*.out >/dev/null 2>&1 && grep -q 'training step ok' /home/support/train-*.out \
+ && ! sinfo -h -o '%T' | grep -qi drain
+""",
+        hints=["Batch scheduler layer: Slurm decides why a job waits, and it records why a node is out of service.",
+               "Read the job's reason column, then the node's drain reason. Check the device path the reason mentions.",
+               "squeue ; sinfo ; sinfo -R ; scontrol show node linux-lab ; ls -ld /dev/infiniband",
+               "Node drained by NHC because /dev/infiniband was missing. It exists now, so: scontrol update nodename=linux-lab state=resume ; then squeue until the job finishes."],
+        explain="`squeue` shows the job PENDING with a reason like `ReqNodeNotAvail` (or `Resources`). `sinfo -R` shows "
+                "*why* the node is drained: `NHC: check_file_test: -e /dev/infiniband returned 1` means the node health "
+                "check found no InfiniBand device, which is a platform/hardware issue. On SUNK the platform fixes the "
+                "hardware, and a passing HPC Verification returns the node; here you resume it yourself with "
+                "`scontrol update nodename=... state=resume`. Exit codes to know: 137/139/143 = 128 + SIGKILL/SIGSEGV/SIGTERM.",
+    ),
 ]
 
 BY_ID = {d["id"]: d for d in DRILLS}

@@ -7,6 +7,14 @@ This is a method, not a list of answers. Use it on every ticket.
 - What changed, and when? Customers usually mention a deploy, an upgrade, maintenance, or a policy change.
 - Severity versus SLA: acknowledge first, then investigate. On a P1 the first update goes out within minutes.
 
+## 1b. Ask for the right information first (CoreWeave's ticket templates)
+Every ticket: org, cluster, namespace, region; the exact error text; when it started; what changed recently; priority (**Low / Medium / High / Urgent**) and business impact.
+- **CKS:** `kubectl describe pod`, `kubectl events`, the Node Pool YAML.
+- **SUNK:** `squeue`, `scontrol show job <id>`, `sinfo` / `sinfo -R`.
+- **Training:** XIDs from `dmesg`, per-rank logs, confirmation RDMA/IB is used (`NCCL_DEBUG=INFO` shows `NET/IB`).
+- **Storage / networking:** PVC/bucket names, access policy, source and destination IPs and ports, the exact error.
+Asking for exactly this, up front, saves a round trip and shows seniority. ([source](https://docs.coreweave.com/support/ticket-templates.md))
+
 ## 2. Pick the layer, then gather evidence top-down
 | Layer | Owner (CKS-style split) | First evidence |
 |---|---|---|

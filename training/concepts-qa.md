@@ -68,9 +68,42 @@ A PVC is the request. The StorageClass dynamically provisions a PV, and the CSI 
 `WaitForFirstConsumer` provisions the volume where the pod lands.
 Failures: PVC Pending (no class, no capacity), Multi-Attach (RWO on two nodes), volume node/AZ affinity conflict, mount permission errors.
 
+**Q15b. What storage does CoreWeave offer, and which fits which job?**
+- **AI Object Storage** (S3 API): the source of truth across clusters and regions (datasets, checkpoints).
+- **LOTA**: S3 with a local NVMe cache on the nodes, which speeds up hot reads inside CoreWeave clusters.
+- **Distributed File Storage** (VAST, POSIX via the `vast-csi` PVC): shared filesystem for training. It can't mount across clusters, AZs or regions, and it's poor for fsync-heavy apps (e.g. etcd).
+- **Local NVMe**: the fastest scratch space, but **wiped on reboot**, so never use it for checkpoints.
+Common tickets: PVC Pending, a PVC that won't delete (a finalizer is holding it: `kubectl get pvc -o yaml`, look for a pod still using it), bucket policies.
+
 ## Observability
 **Q16. How do Prometheus and Grafana fit together, and how do you tell "no data" from "zero"?**
 Prometheus *scrapes* `/metrics` targets (found via ServiceMonitors) and stores time series. Grafana queries Prometheus. "No data" usually means the **collection** broke: check Prometheus targets and the ServiceMonitor ports and labels. A real zero means the app reports zero. Alert on `absent()` or `up == 0` separately from traffic alerts.
+
+## CKS specifics and curveballs
+**Q21. A training pod exited with 137. Or 139, or 143. What do they mean?**
+Exit code = 128 + signal number.
+- **137** = SIGKILL (9): OOMKilled (check `lastState.terminated.reason`), a liveness-probe kill, a node drain, or preemption with no grace time.
+- **139** = SIGSEGV (11): segfault in the app or GPU driver. If it's always the *same GPU*, suspect hardware.
+- **143** = SIGTERM (15): a graceful stop (preemption, scale-down, Slurm time limit, cancel).
+
+**Q22. Name CKS's networking components and what can go wrong.**
+CoreWeave's cluster-components reference lists:
+- **Cilium** CNI (eBPF; Calico deprecated).
+- **CoreDNS** in the managed control plane, plus a **node-local-dns** cache.
+- **MetalLB** for `LoadBalancer` IPs. Its IP pool is finite, so a Service with a pending external IP may mean the pool is exhausted or the IP request wasn't allowed.
+- **Multus** for the extra InfiniBand/RoCE interfaces.
+- **konnectivity-agent** for control-plane-to-node traffic. If it's broken, `kubectl logs/exec` fail while pods themselves run fine.
+Customer-installed networking (a VPN agent rewriting host routes from a DaemonSet) is a classic self-inflicted NotReady.
+(Source: [CKS cluster components](https://docs.coreweave.com/products/cks/reference/cluster-components.md); verify the details before the interview.)
+
+**Q23. A node pool won't scale down after the jobs finished. Or the autoscaler removed a node that was still working. Why?**
+Scale-down only removes nodes it can drain. Blockers: pods without a controller, pods with local storage, PDBs that allow 0 disruptions, `safe-to-evict: false` annotations, and DaemonSet-only nodes misread as busy. The reverse case (a node removed under running work) is usually missing PDBs, or work that isn't marked as such (e.g. a bare pod treated as evictable). Fix: PDBs, controllers, and the right annotations.
+
+**Q24. Multiprocessing vs multithreading?**
+Processes have **separate memory**, so they're isolated, and one crash doesn't kill the others. They communicate via IPC. Threads share one process's memory, so they're lighter and can share data, but they need locks. In Python the GIL limits CPU-bound threads, so CPU-heavy work uses processes (e.g. PyTorch DataLoader workers). Tie-in: a DataLoader with too many workers can blow up RAM and get the container OOMKilled.
+
+**Q25. "What command do you run the most?"**
+Have a real answer: `kubectl describe` (the events explain most failures), or `journalctl -u <svc>` on Linux. Say *why* in one sentence.
 
 ## Level III / CX
 **Q17. How do you decide whether to escalate?**

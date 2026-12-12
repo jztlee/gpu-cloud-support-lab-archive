@@ -6,7 +6,7 @@
 ## The GPU node stack (bottom → top)
 | Layer | What it is | Who owns it on CKS |
 |---|---|---|
-| GPU hardware (H100/A100, NVLink, NVSwitch) | The chips; NVLink connects GPUs *inside* a node at very high bandwidth | CoreWeave |
+| GPU hardware (H100/A100/GB200/GB300, NVLink, NVSwitch) | The chips; NVLink connects GPUs *inside* a node at very high bandwidth | CoreWeave |
 | NIC / InfiniBand HCA, BlueField DPU | Node-to-node fabric; DPU handles isolation/offload | CoreWeave |
 | Kernel driver + NVML | `nvidia.ko` plus the user-space library tools use to query GPUs | CoreWeave (customer may pin the version per node pool) |
 | GPU Operator / device plugin | Installs and manages the stack; advertises `nvidia.com/gpu` to Kubernetes | CoreWeave-managed (**don't install your own on CKS**) |
@@ -21,19 +21,39 @@
 - InfiniBand: `ibstat` / `ibv_devinfo` (port state Active, rate), `ib_write_bw` (perftest bandwidth).
 - **nccl-tests** (`all_reduce_perf`): the standard multi-GPU / multi-node bandwidth sanity check.
 
-## XID errors you should recognise
-| XID | Meaning | Usually |
-|---|---|---|
-| 13 | Graphics engine exception | Often application (bad kernel/memory access) |
-| 31 | GPU memory page fault | Usually application bug |
-| 43 | GPU stopped processing | Often app-triggered; recheck |
-| 48 | Double-bit ECC error | **Hardware**: drain + RMA |
-| 63 / 64 | ECC page retirement / row remapping event (and failure) | Hardware health; may need reset or replacement |
-| 74 | NVLink error | Hardware/interconnect |
-| 79 | GPU fallen off the bus | **Hardware**: drain node + escalate |
-| 94 / 95 | Contained / uncontained ECC error | 95 = hardware, needs a reset |
+## XID errors: who acts on CKS (from CoreWeave's XID support article)
+| XID | Meaning | CoreWeave's classification | What happens / who acts |
+|---|---|---|---|
+| 13, 31, 43 | Graphics exception, GPU memory page fault, GPU stopped | Application | Customer debugs the code (`compute-sanitizer` for 31) |
+| 45, 137 | Follow-on errors | Follow-on | Look for the EARLIER XID or the first crashed rank |
+| 48 | Uncorrectable double-bit ECC | Hardware | CKS cordons and **reboots immediately** (non-interruptible pods are evicted too); not straight to RMA |
+| 63, 160 | Row remap / channel retirement event | Hardware | **Pending** reboot: cordon, wait for non-interruptible work to finish |
+| 64 | Row remap pending or failed | Depends on message | If the remap failed: cordon for hardware triage |
+| 79 | GPU has fallen off the bus | Hardware | Node taken out of service automatically (triage, replacement) |
+| 94 | Contained memory error | Workload impact | Restart the job; an isolated 94 needs no node reset |
+| 95 | Uncontained memory error | Uncertain | Often unclean job teardown; CoreWeave reboots the node |
+| 109, 119 | Context-switch timeout, GSP RPC timeout | Platform | Diagnostics collected + reboot; repeats lead to triage |
+| 145 | NVLink data-layer error | Uncertain | Often transient; ticket if it persists across nodes |
+| 149 | NVLink link events | Hardware/firmware | Depends on subcode; ticket if jobs keep failing on one node |
 
-**Support move:** XIDs that point at hardware (48, 74, 79, 95) mean you cordon/drain the node, escalate with the node name, GPU index, XID and timestamp, and tell the customer to resume from their checkpoint. XIDs that point at the application (13, 31) mean you share the evidence and help the customer debug their code or CUDA versions.
+Read XIDs on the node: `dmesg -T | grep -i xid` / `journalctl -k | grep -i xid`.
+**Support move:** hardware XID → CoreWeave automation usually already acted (check the node's state label). Tell the customer what happened and to resume from checkpoint, and escalate if the automation didn't act or the code recurs. App XID → share the evidence and help the customer debug.
+
+## Node lifecycle on CKS (Node Lifecycle Controller)
+- Labels: `node.coreweave.cloud/state` (current) and `node.coreweave.cloud/pending-state` (where it's going). States include `production`, `production-reboot`, `production-collect-reboot`, `production-powercycle`, `production-powerreset`, `production-powerdrain`, `production-triage`, `triage`, and failure variants such as `production-reboot-fail`.
+- **Immediate transitions** (XID 48 → reboot, XID 79 → triage, thermal): evict right away, including non-interruptible pods (default drain timeout 3 min for the reboot case).
+- **Pending transitions** (XID 63, XID 160): the node is cordoned with annotation `node.coreweave.cloud/cordonReason=NLCCPendingExitProduction`, and the move waits until non-interruptible pods finish.
+- Pod labels that control this:
+  - `qos.coreweave.cloud/interruptable: "true"` (spelled that way): the pod may be interrupted without waiting.
+  - `qos.coreweave.com/graceful-interruptible: "true"`: the drain starts, but the maintenance waits for the pod to terminate (up to `terminationGracePeriodSeconds`).
+  - `qos.coreweave.com/explicit-eviction: "true"`: uses the Eviction API, honours PodDisruptionBudgets, retries if blocked.
+- **Interview trap:** a pod in **CrashLoopBackOff still has phase Running**, so it counts as active, non-interruptible work and can hold a node cordoned in a pending transition **indefinitely**. Fix: the customer deletes the pod or labels it interruptible.
+- **Triage:** cordon + NoSchedule taint, then the node is replaced, with a 20–40 min gap unless **prefill** is on. A node that needs the full onboarding test suite can take ~48 h to return.
+- Inspect: `kubectl describe node <n>` (labels, annotations, taints, conditions), `kubectl events --for=node/<n>`.
+
+## HPC Verification vs Node Health Check (NHC)
+- **HPC Verification:** at the top of each hour, on **idle** nodes only (no customer pod holding a GPU), it runs tests for silent data corruption, precision performance regressions and thermal soak. Trigger it manually: `cwic node verify <node>`. A busy node is skipped and retried the next hour. Don't put **NoExecute** taints on nodes, because verification pods don't tolerate them (NoSchedule/PreferNoSchedule are fine).
+- **NHC** is a separate health-check mechanism. In SUNK, its failures show up as Slurm drain reasons starting with `NHC:`.
 
 ## Distributed training and NCCL
 - Data-parallel training: every GPU computes gradients, then an **all-reduce** (via NCCL) averages them. Every step waits for the **slowest rank**, so one bad GPU or link slows the whole job (lab `gpu-xid`).
@@ -42,17 +62,50 @@
   - **Timeouts / hangs**: a dead rank, a network partition, or a mismatched world size (`--nnodes`). Check every pod is Running, look for XIDs, look at NCCL logs.
   - **Very slow multi-node**: NCCL fell back to TCP sockets instead of IB. Set `NCCL_DEBUG=INFO` and look for `NET/IB` vs `NET/Socket`. Check `NCCL_IB_HCA` and `NCCL_SOCKET_IFNAME`, and that the pod requests the RDMA/IB resources.
   - **`unhandled system error`**: often IB port down or a misconfigured HCA. Run `ibstat` on the node, which is provider-side.
-- **SHARP**: in-network reduction on IB switches (CoreWeave says it's not enabled by default).
+- **SHARP**: in-network reduction on IB switches. On CoreWeave it is **not enabled by default**, and `NCCL_COLLNET_ENABLE` defaults to 0. Loading the plugin alone doesn't enable it.
+
+### NCCL configuration on CoreWeave (from the NCCL configuration reference)
+- `NCCL_SOCKET_IFNAME=eth0` (front-end interface), `NCCL_IB_HCA=ibp` (CoreWeave IB devices), `NCCL_DEBUG=INFO` for diagnosis.
+- `NCCL_IB_RETRY_CNT` maxes out at **7**: the field is 3 bits, so 8+ wraps to a tiny value. A classic misconfiguration.
+- Leave `NCCL_NET_PLUGIN` unset on InfiniBand. All ranks must use matching settings.
+- Pods must request the RDMA/InfiniBand device resource described in CoreWeave's "GPUDirect RDMA with InfiniBand" guide (often `rdma/ib`; confirm the exact name in the docs).
+- NVL72 systems: keep the job inside one NVLink domain (node label `nvidia.com/gpu.clique`).
+
+### Playbook: "multi-node training is slow"
+1. Baseline with nccl-tests `all_reduce_perf` (bus bandwidth vs expected).
+2. NCCL log says `NET/IB`? `NET/Socket` means TCP fallback, roughly 10× slower.
+3. `ibstat` on the nodes: any port Down?
+4. Check the RDMA resource request and the env vars above.
+5. NVLink domain placement on NVL72.
+6. Bisect nodes (run on halves) to find a bad HCA or straggler.
+
+### Playbook: NCCL errors / hangs
+- **NCCL error 6 (remote error):** a peer died. Find the **first** rank that failed; the others are collateral damage.
+- **WorkNCCL watchdog timeout:** rule out dataloader or storage starvation first, then a crashed rank, and suspect the fabric last.
+- Get per-rank logs, `dmesg` XIDs on each node, and confirm RDMA is in use.
+
+## SUNK (Slurm on Kubernetes)
+- Each Slurm compute node is a **slurmd pod pinned 1:1 to a Kubernetes node**. Login nodes are SSH-reachable pods. A **Syncer** mirrors state both ways, so a not-ready pod shows as a drained Slurm node, and vice versa.
+- Pods using the **SUNK Pod Scheduler** are scheduled by Slurm. Pods on the default scheduler are invisible to Slurm.
+- `topology.conf` is generated from IB/NVLink node labels.
+- Commands: `sinfo` (partitions and node states), `sinfo -R` (**drain reasons**), `squeue` (jobs, with the reason column: `Resources`, `Priority`, `ReqNodeNotAvail`), `scontrol show node <n>`, `scontrol show job <id>`, `scontrol update nodename=<n> state=resume` (an admin action).
+- Drain reasons you'll see: `NHC: ...` (e.g. `NHC: check_file_test: -e /dev/infiniband returned 1` = IB device missing), `prolog pre-hook failed`, `scheduler: k8s pod deletion timeout`, `batch job complete failure`, `k8s:*`. A node marked `sunk:verify-undrain` returns to service when HPC Verification passes.
+- **Exit codes** (128 + signal number):
+  - **137** = SIGKILL (9): OOMKilled, liveness kill, preemption with GraceTime 0, node drain. Check `lastState.terminated.reason`.
+  - **139** = SIGSEGV (11): app crash or GPU driver issue. The *same GPU every time* points to hardware.
+  - **143** = SIGTERM (15): graceful preemption, scale-down, time limit, cancel.
 
 ## InfiniBand vs Ethernet / RoCE
 InfiniBand is lossless, credit-based and RDMA-native, with very low latency. CoreWeave describes a non-blocking fat-tree. **RoCE** is RDMA over Converged Ethernet. CoreWeave exposes fabric topology as **node labels**, so jobs can be placed close together.
 
-## Scheduling at scale: Kueue and SUNK
+## Scheduling at scale: Kueue
 - **Kueue**: a Kubernetes-native job queue with quotas and ResourceFlavors (GPU types). CoreWeave offers it as a chart. Pending with no events may mean the job is waiting in Kueue: `kubectl get workloads`.
-- **SUNK (Slurm on Kubernetes)**: CoreWeave's way to run **Slurm** (the classic HPC batch scheduler: `sbatch`, `squeue`, `sinfo`) on CKS. Research teams keep their familiar Slurm workflow, while nodes and pods are managed by Kubernetes. Support angle: a job stuck in the Slurm queue could be Slurm partitions/limits, or underlying Kubernetes node availability.
 
 ## GPU memory vs system memory
 GPU memory (HBM, 80 GB on H100/A100 80GB) holds the model, activations and optimizer state. "CUDA out of memory" is an **application** error (reduce the batch size, use activation checkpointing). A container **OOMKilled** (exit 137) is **system RAM** hitting its cgroup limit. That's a different fix: raise the memory limit or reduce dataloader workers.
 
 ## Honest one-liner for the interview
 > "I haven't operated InfiniBand or physical H100s. I've studied how NCCL uses IB/RDMA and practised the support workflow on simulated GPU nodes. For a slow multi-node job, the first thing I'd check is whether NCCL is actually on the IB transport."
+
+## Sources
+CoreWeave docs: [Node lifecycle state transitions](https://docs.coreweave.com/platform/fleet-management/node-lifecycle/state-transitions.md) · [GPU XID codes](https://docs.coreweave.com/support/cks/articles/what-do-gpu-xid-error-codes-mean) · [HPC Verification](https://docs.coreweave.com/platform/fleet-management/hpc-verification.md) · [NCCL configuration](https://docs.coreweave.com/products/networking/hpc-interconnect/nccl-configuration-reference.md) · [Slow multi-node NCCL](https://docs.coreweave.com/support/platform/articles/why-is-my-multi-node-nccl-training-slow.md) · [NCCL errors](https://docs.coreweave.com/support/sunk/articles/what-do-nccl-errors-mean) · [SUNK](https://docs.coreweave.com/products/sunk.md) · [SUNK drained nodes](https://docs.coreweave.com/support/sunk/articles/why-is-my-node-drained-or-cordoned) · [Exit codes](https://docs.coreweave.com/support/sunk/articles/what-do-training-job-exit-codes-mean). Checked 2026-12-12.

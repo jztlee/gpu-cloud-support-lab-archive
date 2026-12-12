@@ -104,6 +104,11 @@ def restore_baseline(state=None, quiet=False):
                             ("deployment", "inference-api-canary", "meridian-intelligence"),
                             ("limitrange", "tenant-defaults", "meridian-intelligence")]:
         kubectl("delete", kind_, name, "-n", ns, "--ignore-not-found")
+    kubectl("delete", "pod", "debug-notebook-7f9c", "-n", "atlas-ai", "--ignore-not-found", "--wait=false")
+    kubectl("label", "node", "gpu-h100-node-02", "node.coreweave.cloud/state-", "node.coreweave.cloud/pending-state-",
+            check=False)
+    kubectl("annotate", "node", "gpu-h100-node-02", "node.coreweave.cloud/cordonReason-", "lab.gpu-cloud/pending-since-",
+            check=False)
     cd = get("deployment", "coredns", "kube-system")
     if cd and cd["spec"].get("replicas", 0) == 0:
         kubectl("scale", "deployment", "coredns", "-n", "kube-system", "--replicas=2")

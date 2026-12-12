@@ -374,6 +374,50 @@ def inj_multi_layer(state):
     apply_obj(np)
 
 
+LIFECYCLE_NODE = "gpu-h100-node-02"
+
+
+def inj_lifecycle_stalled(state):
+    n = LIFECYCLE_NODE
+    t = _trainer()
+    t["spec"]["template"]["metadata"]["labels"]["qos.coreweave.cloud/interruptable"] = "true"
+    apply_obj(t)
+    pod = {"apiVersion": "v1", "kind": "Pod",
+           "metadata": {"name": "debug-notebook-7f9c", "namespace": "atlas-ai",
+                        "labels": {"app": "debug-notebook", "owner": "ml-research"}},
+           "spec": {"nodeName": n,
+                    "tolerations": [{"operator": "Exists"}],
+                    "containers": [{"name": "notebook", "image": "nvcr.io/nvidia/pytorch:24.10-py3",
+                                    "command": ["jupyter", "lab"],
+                                    "resources": {"requests": {"cpu": "2", "memory": "8Gi", "nvidia.com/gpu": "1"},
+                                                  "limits": {"cpu": "2", "memory": "8Gi", "nvidia.com/gpu": "1"}}}]}}
+    apply_obj(pod)
+    kubectl("cordon", n)
+    kubectl("label", "node", n, "node.coreweave.cloud/state=production",
+            "node.coreweave.cloud/pending-state=production-reboot", "--overwrite")
+    kubectl("annotate", "node", n, "node.coreweave.cloud/cordonReason=NLCCPendingExitProduction",
+            "lab.gpu-cloud/pending-since=2026-12-10T09:14:00Z", "--overwrite")
+
+
+def cleanup_lifecycle_stalled(state):
+    n = LIFECYCLE_NODE
+    kubectl("delete", "pod", "debug-notebook-7f9c", "-n", "atlas-ai", "--ignore-not-found", "--wait=false")
+    kubectl("label", "node", n, "node.coreweave.cloud/state-", "node.coreweave.cloud/pending-state-", check=False)
+    kubectl("annotate", "node", n, "node.coreweave.cloud/cordonReason-", "lab.gpu-cloud/pending-since-", check=False)
+    kubectl("uncordon", n, check=False)
+
+
+def chk_lifecycle(state):
+    pods = kjson("get", "pods", "-A", "--field-selector", f"spec.nodeName={LIFECYCLE_NODE}")["items"]
+    blockers = [f"{p['metadata']['namespace']}/{p['metadata']['name']}" for p in pods
+                if not p["metadata"].get("deletionTimestamp")
+                and p["metadata"]["namespace"] in ("atlas-ai", "meridian-intelligence", "vector-research")
+                and p["metadata"].get("labels", {}).get("qos.coreweave.cloud/interruptable") != "true"]
+    return [(not blockers, "Node can proceed with its pending reboot (no non-interruptible customer work)",
+             ", ".join(blockers) or "nothing blocking"),
+            c.gpu_workers_running()]
+
+
 # ---------------------------------------------------------------------------
 # catalog
 # ---------------------------------------------------------------------------
@@ -619,6 +663,15 @@ SCENARIOS = [
          impact="All pipelines down.",
          expected="Pipeline runs succeed.",
          evidence="Change set touched the feature-store Service and NetworkPolicy.",
+         ),
+    dict(id="lifecycle-stalled", priority=1, category="Node lifecycle (CKS-style)", customer="Atlas AI (internal)",
+         severity="P3", inject=inj_lifecycle_stalled, cleanup=cleanup_lifecycle_stalled, checks=chk_lifecycle,
+         symptoms="INTERNAL: Fleet dashboard shows gpu-h100-node-02 has been waiting for a scheduled reboot (GPU row-"
+                  "remap repair) since Dec 10. Atlas AI's training workers keep landing on the other node only, and "
+                  "their account team asks why one of their 2 reserved H100 nodes has been unusable for two days.",
+         impact="Customer paying for a node they can't use; a pending GPU repair isn't happening.",
+         expected="The node completes its maintenance and returns to service.",
+         evidence="Node shows SchedulingDisabled; pending-state label present.",
          ),
 ]
 
