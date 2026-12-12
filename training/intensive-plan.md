@@ -43,27 +43,30 @@ files (rmdir/FHS), kernel (config/GRUB), vim, resources. Together they cover **e
 
 ## Schedule
 
+**Study files** (read, then answer out loud): `assessment-review.md`, `concepts-qa.md` (20 Qs), `hpc-gpu-primer.md`, `mock-interview.md`.
+
 **Sat evening (2 h)**
 - Read `training/assessment-review.md` (20 min). Fix the 3 wrong answers in your head.
+- `concepts-qa.md` Q1–Q8 out loud (30 min).
 - Linux drills: `sudoedit`, `hosts`, `route` (guided → solo).
 
 **Sun (6–7 h), the core day**
 - AM: K8s workloads: `crashloop-config`, `liveness-probe`, `readiness-probe`, `oomkilled` + `limitrange-default`.
 - Midday: networking/LB: `service-selector`, `target-port`, `lb-rogue-endpoint`, `netpol-dns`, `coredns-outage` (compare the last two: customer vs platform).
 - PM: Linux drills: `systemd`, `text`, `regex`, `perms`, `disk`, `files`.
-- Evening: **mock interview #1** (30 min), then review weak spots.
+- Evening: `hpc-gpu-primer.md` (30 min) + `concepts-qa.md` Q9–Q20 out loud. Then **mock interview #1** (Rounds 1–3, 30 min).
 
 **Mon (interview day)**
-- 60-min warm-up only: 2 solo redos you already know + `kernel` and `vim` drills. Then stop and rest before the call.
+- 60-min warm-up only: 2 solo redos you already know + `kernel` and `vim` drills, then re-read the XID table and Q17–Q18. Then stop and rest before the call.
 
 **Tue**
 - Storage + limits: `pvc-pending`, `storage-affinity`, `limitrange-max`, `gpu-quota` solo.
 - Observability: `scrape-failure`, `gpu-util-anomaly`, `gpu-xid` solo (Grafana).
 - Security: `tenant-isolation`, `rbac-serviceaccount`.
-- `multi-layer` (the senior-level one). **Mock interview #2.**
+- `multi-layer` (the senior-level one). **Mock interview #2: the full 45 min, including Round 4 (escalation, comms, ticket QA, mentoring).**
 
 **Wed (interview day)**
-- Warm-up: 2 solo redos + review your incident reports, then rest.
+- Warm-up: 2 solo redos + review your incident reports + the primer's one-liners, then rest.
 
 ## How to talk about it (honest framing)
 > "To prepare, I built a separate Kubernetes training lab: first on EKS, then locally on kind. It has simulated H100/A100 GPU nodes and three fictional customers. I worked through incidents across GPU scheduling, node management, networking, storage, observability and Linux, guided first and then solo against the clock."
