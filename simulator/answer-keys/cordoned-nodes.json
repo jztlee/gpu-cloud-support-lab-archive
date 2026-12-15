@@ -7,6 +7,7 @@
   ],
   "root_cause": "Maintenance cordoned and drained both H100 nodes; the post-maintenance uncordon step was missed. Pods fail with 'node(s) were unschedulable'.",
   "remediation": [
+    "Read WHY it is cordoned: kubectl get node <node> -o jsonpath='{.metadata.annotations.node\\.coreweave\\.cloud/cordonReason}'. On CKS an empty result means a plain kubectl cordon (someone's own action); NLCCPendingExitProduction or NeedsTriage means CoreWeave automation cordoned it, and you must NOT uncordon (automation reapplies it).",
     "Verify the nodes are healthy first (Ready, GPU health metrics normal, maintenance actually complete).",
     "kubectl uncordon gpu-h100-node-01 gpu-h100-node-02",
     "Confirm workers schedule; apologise and give a timeline; add 'uncordon + verify' to the maintenance runbook."
@@ -14,7 +15,7 @@
   "verification": "Trainer pods Running; nodes schedulable.",
   "ownership": "Platform provider (operational miss in maintenance).",
   "job_requirement": "Node lifecycle (cordon/drain/uncordon), maintenance communication, runbook improvement.",
-  "coreweave_mapping": "CoreWeave cordons nodes for triage/maintenance and replaces bad ones; support must tell 'cordoned for a reason' from 'forgot to uncordon' before acting.",
+  "coreweave_mapping": "CoreWeave's 'Node cordoning' page: the node.coreweave.cloud/cordonReason annotation tells a CoreWeave cordon (NLCCPendingExitProduction, NeedsTriage, AdminTemporaryFailure) from a plain kubectl cordon, which has no annotation. Spot preemption uses the qos.coreweave.cloud/pending-preemption label instead. (Source: docs.coreweave.com, checked 2026-12-12.)",
   "simulated_vs_real": "Scheduling decisions, quotas, events and node objects are real Kubernetes behaviour; the GPU nodes and GPUs are simulated (KWOK), and no container executes on them.",
-  "interview_angle": "I checked node health before uncordoning \u2014 uncordoning a node that was cordoned for a real fault would push customer jobs onto bad hardware."
+  "interview_angle": "I checked node health before uncordoning — uncordoning a node that was cordoned for a real fault would push customer jobs onto bad hardware."
 }

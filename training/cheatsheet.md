@@ -39,6 +39,13 @@ kubectl logs POD -n NS --previous
 kubectl get nodes -L nvidia.com/gpu.product
 kubectl describe node NODE
 ```
+CKS-style node checks (same commands CoreWeave's docs and ticket templates use):
+```
+kubectl get nodes -L node.kubernetes.io/instance-type,node.coreweave.cloud/state,node.coreweave.cloud/pending-state
+kubectl get node NODE -o jsonpath='{.metadata.annotations.node\.coreweave\.cloud/cordonReason}'
+kubectl events -n default --for node/NODE
+```
+What to look at: `state` is where the node is in its lifecycle (production, production-reboot, triage); `pending-state` is where it is going next. An empty cordon reason means someone ran a plain `kubectl cordon`.
 
 ## 5. Network and storage
 ```

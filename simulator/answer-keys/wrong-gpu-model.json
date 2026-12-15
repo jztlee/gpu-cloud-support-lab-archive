@@ -13,7 +13,7 @@
   "verification": "Trainer pods Running on gpu-h100-node-*; `lab verify` passes.",
   "ownership": "Customer configuration.",
   "job_requirement": "Kubernetes scheduling, node labels, customer migration support, knowledge-base material.",
-  "coreweave_mapping": "CoreWeave docs explicitly warn about deprecated/incorrect selectors (e.g. use node.kubernetes.io/instance-type instead of node.coreweave.cloud/class). Same class of issue.",
+  "coreweave_mapping": "CoreWeave docs recommend selecting GPU type with the cloud-neutral gpu.nvidia.com/class or gpu.nvidia.com/model labels, or the instance with node.kubernetes.io/instance-type / node.coreweave.cloud/type (Instance IDs like gd-8xh100ib-i128). Copying a vendor-specific label value from another cloud is the same class of issue. (Source: docs.coreweave.com, checked 2026-12-12.)",
   "simulated_vs_real": "Scheduling decisions, quotas, events and node objects are real Kubernetes behaviour; the GPU nodes and GPUs are simulated (KWOK), and no container executes on them.",
   "interview_angle": "Classic migration issue: I compared the selector to real node labels, found the provider-specific value, and recommended selecting on documented labels."
 }

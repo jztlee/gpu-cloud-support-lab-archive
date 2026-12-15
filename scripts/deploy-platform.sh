@@ -44,6 +44,10 @@ k apply -f "$LAB_ROOT/gpu-simulation/vendor/kwok-$KWOK_VERSION.yaml"
 k apply -f "$LAB_ROOT/gpu-simulation/vendor/kwok-stage-fast-$KWOK_VERSION.yaml"
 k -n kube-system patch deployment kwok-controller --type merge \
   -p '{"spec":{"template":{"spec":{"nodeSelector":{"lab.gpu-cloud/node-kind":"real-cpu-worker"}}}}}'
+# Give simulated nodes the host's IP, not the KWOK pod IP. With a pod IP, kindnet on the other
+# real nodes can't route to it and crash-loops ("Maximum retries reconciling node routes").
+k -n kube-system patch deployment kwok-controller --type json \
+  -p '[{"op":"replace","path":"/spec/template/spec/containers/0/args/1","value":"--node-ip=$(HOST_IP)"}]'
 k -n kube-system rollout status deployment kwok-controller --timeout=180s
 k apply -f "$LAB_ROOT/gpu-simulation/fake-gpu-nodes.yaml"
 

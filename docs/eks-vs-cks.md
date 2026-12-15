@@ -13,7 +13,7 @@ Sources: CoreWeave public docs (products/cks; support/what-coreweave-manages; CK
 | Fabric | InfiniBand (non-blocking fat-tree, SHARP-capable), RoCE; topology exposed as node labels | Not simulated (see below) |
 | Shared responsibility | CoreWeave: hardware, fabric, OS image, drivers, control plane, managed add-ons. Customer: workloads, images, namespaces/RBAC/policies, Helm-installed components, Services/NetworkPolicies/DNS they install | Scenarios are tagged with the same split so you practise the "whose problem is this?" call |
 | Observability | CoreWeave Grafana with node logs and GPU utilisation; audit logs via API server | kube-prometheus-stack + lab dashboard; GPU panels clearly marked SIMULATED |
-| Scheduling advice | Trust the scheduler over Grafana; use `node.kubernetes.io/instance-type` not deprecated `node.coreweave.cloud/class`; `is_gpu=true:PreferNoSchedule` is a soft taint; don't tolerate CoreWeave triage/maintenance taints | Same scheduler mechanics; label names are lab-specific (`nvidia.com/gpu.product`, `lab.gpu-cloud/*`) |
+| Scheduling advice | Trust the scheduler over Grafana; select GPU type with `gpu.nvidia.com/class` / `gpu.nvidia.com/model` or the instance with `node.kubernetes.io/instance-type` / `node.coreweave.cloud/type`; `is_gpu=true:PreferNoSchedule` is a soft taint; don't tolerate CoreWeave triage/maintenance taints | Same scheduler mechanics. Simulated nodes carry CKS-style labels (`node.kubernetes.io/instance-type=gd-8xh100ib-i128`, `node.coreweave.cloud/state`, `compute.coreweave.com/node-pool`, `is_gpu` taint) plus GFD labels (`nvidia.com/gpu.product`); drill-specific keys stay `lab.gpu-cloud/*` |
 
 ## Concepts that cannot be simulated here (study separately)
 

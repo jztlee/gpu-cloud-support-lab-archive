@@ -105,8 +105,11 @@ def restore_baseline(state=None, quiet=False):
                             ("limitrange", "tenant-defaults", "meridian-intelligence")]:
         kubectl("delete", kind_, name, "-n", ns, "--ignore-not-found")
     kubectl("delete", "pod", "debug-notebook-7f9c", "-n", "atlas-ai", "--ignore-not-found", "--wait=false")
-    kubectl("label", "node", "gpu-h100-node-02", "node.coreweave.cloud/state-", "node.coreweave.cloud/pending-state-",
-            check=False)
+    for n in ("gpu-h100-node-01", "gpu-h100-node-02", "gpu-a100-node-01", "gpu-a100-node-02"):
+        kubectl("label", "node", n, "node.coreweave.cloud/state=production", "node.coreweave.cloud/pending-state-",
+                "--overwrite", check=False)
+    kubectl("delete", "events", "-n", "default", "--field-selector", "involvedObject.kind=Node,source=lab-nlcc-sim",
+            "--ignore-not-found", check=False)
     kubectl("annotate", "node", "gpu-h100-node-02", "node.coreweave.cloud/cordonReason-", "lab.gpu-cloud/pending-since-",
             check=False)
     cd = get("deployment", "coredns", "kube-system")
@@ -155,6 +158,16 @@ def cmd_start(a):
     save(p)
 
 
+# Ticket intake fields follow CoreWeave's public "Support ticket templates" page
+# (org, cluster, region/zone, namespace, Low/Medium/High/Urgent priority). Values are lab fiction.
+CLUSTER_NAME = "lab-cks-01"
+REGION_ZONE = "US-EAST-04 / US-EAST-04A"
+PRIORITY = {"P1": "Urgent", "P2": "High", "P3": "Medium"}
+ORG_IDS = {"Atlas AI": "atlas01", "Meridian Intelligence": "meridn01", "Vector Research": "vectr01"}
+TICKET_NS = {"Atlas AI": "atlas-ai", "Meridian Intelligence": "meridian-intelligence",
+             "Vector Research": "vector-research"}
+
+
 def ticket_text(t):
     sc = BY_ID[t["scenario"]]
     opened = dt.datetime.fromisoformat(t["opened_at"].replace("Z", "+00:00"))
@@ -162,8 +175,10 @@ def ticket_text(t):
     return textwrap.dedent(f"""\
     ==========================================================================
     Ticket:        {t['ticket_id']}
-    Customer:      {sc['customer']}
-    Severity:      {sc['severity']} — {dict(P1='Critical', P2='High', P3='Normal')[sc['severity']]}
+    Customer:      {sc['customer']}   (Org ID: {ORG_IDS.get(sc['customer'].split(' (')[0], 'internal')})
+    Cluster:       {CLUSTER_NAME}   Region/Zone: {REGION_ZONE}
+    Namespace:     {TICKET_NS.get(sc['customer'].split(' (')[0], '(not stated)')}
+    Priority:      {PRIORITY[sc['severity']]} ({sc['severity']})
     SLA target:    {SLA[sc['severity']]} minutes to mitigation
     Opened:        {et(opened)}
     Issue began:   ~{et(began)} (customer estimate)

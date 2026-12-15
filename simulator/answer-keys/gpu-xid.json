@@ -8,15 +8,17 @@
   "root_cause": "A GPU on one H100 node hit XID 79 (fallen off the bus). The training worker on that node stalls on collective ops (NCCL), slowing the whole job. Pods look Running because Kubernetes doesn't know the GPU is broken.",
   "remediation": [
     "Confirm via metrics: XID 79 + health=0 on <node> gpu 5; other GPUs on that node idle-ish.",
-    "Fence the node: kubectl cordon <node> (consider a NoSchedule taint with a reason).",
-    "Move the workload: kubectl drain <node> --ignore-daemonsets --delete-emptydir-data or delete the affected worker pod \u2014 warn the customer first: the run restarts from last checkpoint.",
+    "On real CKS, check what automation already did FIRST: kubectl get node <node> -L node.coreweave.cloud/state,node.coreweave.cloud/pending-state ; kubectl describe node <node> (GPUFallenOffBus condition, NeedsTriage) ; kubectl events -n default --for node/<node>. XID 79 should move the node to state=triage immediately and CKS delivers a replacement (20-40 min gap unless Node Pool prefill is on).",
+    "Here automation did NOT fire (the lab has no lifecycle controller). CoreWeave's XID article lists exactly this as a reason to open a ticket: 'a GPU fault requires a Node transition, but the conditions and events don't show it'.",
+    "Fence the node meanwhile. On CKS the documented manual cordon is `cwic node cordon` (sets AdminTemporaryFailure, which automation leaves in place); a plain kubectl cordon can be cleared by automation. In the lab: kubectl cordon <node>.",
+    "Move the workload: delete the affected worker pod (or drain) after warning the customer that the run restarts from its last checkpoint.",
     "Confirm the worker reschedules on healthy H100 capacity.",
-    "Escalate to hardware/platform team for node replacement/RMA with evidence (node, GPU index, XID, time)."
+    "Escalate with the evidence CoreWeave's XID article asks for: node name, GPU PCI address/UUID, timestamped XID lines, affected pod, node conditions and events."
   ],
-  "verification": "Node cordoned/tainted, no Atlas pods on it, all trainers Running elsewhere. (Fault stays until hardware is replaced \u2014 expected.)",
+  "verification": "Node cordoned/tainted, no Atlas pods on it, all trainers Running elsewhere. (Fault stays until hardware is replaced — expected.)",
   "ownership": "Platform provider (hardware). Escalation required.",
   "job_requirement": "Observability (Grafana/Prometheus), GPU health, node lifecycle, escalation with evidence, customer comms about checkpoint restart.",
-  "coreweave_mapping": "CoreWeave detects GPU faults, cordons nodes and replaces hardware; customers are told to checkpoint. This is that workflow from the support side.",
-  "simulated_vs_real": "Metrics are synthetic (dcgm-exporter-sim). Cordon/drain/rescheduling is real Kubernetes behaviour; no real GPU failed.",
-  "interview_angle": "Pods all said Running, so I went to GPU metrics, found an XID 79 on one GPU, fenced the node, moved the worker after warning about a checkpoint restart, and escalated with evidence."
+  "coreweave_mapping": "CKS maps XID 79 to the GPUFallenOffBus condition and an IMMEDIATE move to triage with an automatic replacement node; support's job is to confirm the transition happened (labels, conditions, events, cordonReason) and escalate when it didn't. (Source: docs.coreweave.com, checked 2026-12-12.)",
+  "simulated_vs_real": "Metrics are synthetic (dcgm-exporter-sim) and there is no lifecycle controller, so the auto-triage a real CKS node would get never happens. Cordon/drain/rescheduling is real Kubernetes behaviour; no real GPU failed.",
+  "interview_angle": "Pods all said Running, so I went to GPU metrics and found XID 79 on one GPU. On CKS I'd first check whether the node moved to triage on its own, since XID 79 is an immediate transition. It hadn't, so I fenced it, moved the worker after warning about a checkpoint restart, and escalated with node, PCI address, XID lines and events."
 }

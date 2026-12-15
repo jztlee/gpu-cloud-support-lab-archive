@@ -238,6 +238,8 @@ def inj_rbac(state):
 def inj_limitrange_max(state):
     lr = manifest_obj(VECTOR, "LimitRange", "vector-defaults")
     lr["spec"]["limits"][0]["max"] = {"memory": "96Mi", "cpu": "500m"}
+    # The API server rejects a LimitRange whose default exceeds its max, so cap the default too.
+    lr["spec"]["limits"][0].setdefault("default", {})["memory"] = "96Mi"
     apply_obj(lr)
     fs = manifest_obj(VECTOR, "Deployment", "feature-store")
     fs["spec"]["template"]["metadata"].setdefault("annotations", {})["ops.vector.ai/restarted"] = "governance-review"
@@ -377,6 +379,19 @@ def inj_multi_layer(state):
 LIFECYCLE_NODE = "gpu-h100-node-02"
 
 
+def _node_event(node, reason, message, type_="Normal", ts="2026-12-10T09:14:00Z"):
+    """A Node event shaped like the ones CKS lifecycle automation emits (see CoreWeave's
+    'Node state transitions in CKS'). Read it with: kubectl events -n default --for node/<name>.
+    KWOK rewrites node conditions on every heartbeat, so the lab can't simulate CoreWeave's
+    custom Node conditions (PendingPhaseState, GPURowRemap, ...); labels, annotations and events carry the signal."""
+    apply_obj({"apiVersion": "v1", "kind": "Event",
+               "metadata": {"name": f"{node}.{reason.lower()}", "namespace": "default"},
+               "involvedObject": {"apiVersion": "v1", "kind": "Node", "name": node, "uid": node},
+               "reason": reason, "message": message, "type": type_, "count": 1,
+               "firstTimestamp": ts, "lastTimestamp": ts,
+               "source": {"component": "lab-nlcc-sim"}, "reportingComponent": "lab-nlcc-sim"})
+
+
 def inj_lifecycle_stalled(state):
     n = LIFECYCLE_NODE
     t = _trainer()
@@ -397,12 +412,20 @@ def inj_lifecycle_stalled(state):
             "node.coreweave.cloud/pending-state=production-reboot", "--overwrite")
     kubectl("annotate", "node", n, "node.coreweave.cloud/cordonReason=NLCCPendingExitProduction",
             "lab.gpu-cloud/pending-since=2026-12-10T09:14:00Z", "--overwrite")
+    _node_event(n, "CWNCPhaseNccPendingChange",
+                "Node condition GPURowRemap requested pending state production-reboot")
+    _node_event(n, "CWNCPhasePendingTenantWorkloadRunning",
+                "Pending state production-reboot blocked: 1 tenant workload(s) running: atlas-ai/debug-notebook-7f9c",
+                ts=dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
 
 
 def cleanup_lifecycle_stalled(state):
     n = LIFECYCLE_NODE
     kubectl("delete", "pod", "debug-notebook-7f9c", "-n", "atlas-ai", "--ignore-not-found", "--wait=false")
-    kubectl("label", "node", n, "node.coreweave.cloud/state-", "node.coreweave.cloud/pending-state-", check=False)
+    kubectl("label", "node", n, "node.coreweave.cloud/state=production", "node.coreweave.cloud/pending-state-",
+            "--overwrite", check=False)
+    for r in ("cwncphasenccpendingchange", "cwncphasependingtenantworkloadrunning"):
+        kubectl("delete", "event", f"{n}.{r}", "-n", "default", "--ignore-not-found", check=False)
     kubectl("annotate", "node", n, "node.coreweave.cloud/cordonReason-", "lab.gpu-cloud/pending-since-", check=False)
     kubectl("uncordon", n, check=False)
 
